@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import asyncio
 import os
 import base64
@@ -855,6 +857,46 @@ class MyPlugin(Star):
                 pass
         return encoded
 
+    async def _get_base64_font_async(self) -> str:
+        """异步按需加载字体 base64，避免 10MB 字体读盘阻塞事件循环。"""
+        now = time.monotonic()
+        with self._font_cache_lock:
+            if self._font_b64_cache and now < self._font_cache_expire_at:
+                return self._font_b64_cache
+        font_path = getattr(self, "_font_path", None)
+        if font_path is None:
+            plugin_dir = getattr(self, "plugin_dir", None)
+            font_path = (plugin_dir / "MiSans-Medium.ttf") if plugin_dir else None
+        if not font_path or not font_path.exists():
+            return ""
+        try:
+            raw_bytes = await asyncio.to_thread(font_path.read_bytes)
+            encoded = await asyncio.to_thread(
+                lambda data: base64.b64encode(data).decode("utf-8"), raw_bytes
+            )
+        except OSError as e:
+            logger.warning(f"⚠️ 读取 MiSans-Medium.ttf 失败: {e}")
+            return ""
+        expire_at = time.monotonic() + float(getattr(self, "_font_cache_ttl", 60.0))
+        with self._font_cache_lock:
+            self._font_b64_cache = encoded
+            self._font_cache_expire_at = expire_at
+            if self._font_evict_handle is not None:
+                try:
+                    self._font_evict_handle.cancel()
+                except Exception:
+                    pass
+                self._font_evict_handle = None
+            try:
+                loop = asyncio.get_running_loop()
+                self._font_evict_handle = loop.call_later(
+                    float(getattr(self, "_font_cache_ttl", 60.0)) + 0.5,
+                    self._evict_expired_font_cache,
+                )
+            except RuntimeError:
+                pass
+        return encoded
+
     @property
     def base64_font(self) -> str:
         return self._get_base64_font()
@@ -982,26 +1024,40 @@ class MyPlugin(Star):
     def _compress_image(self, img_data: bytes, max_size: int = 800, quality: int = 75, fmt: str = "WEBP") -> tuple[str, bytes]:
         """压缩图片：缩放 + 转格式，返回 (mime_type, compressed_bytes)"""
         try:
-            img = Image.open(io.BytesIO(img_data))
-            # 缩放：保持比例，最长边不超过 max_size
-            w, h = img.size
-            if max(w, h) > max_size:
-                ratio = max_size / max(w, h)
-                new_w, new_h = int(w * ratio), int(h * ratio)
-                img = img.resize((new_w, new_h), Image.LANCZOS)
-            # 转换格式
-            if fmt == "WEBP":
-                mime = "image/webp"
-                save_fmt = "WEBP"
-            else:
-                mime = "image/jpeg"
-                save_fmt = "JPEG"
-            buf = io.BytesIO()
-            # JPEG 不支持 alpha 通道
-            if save_fmt == "JPEG" and img.mode in ("RGBA", "LA", "P"):
-                img = img.convert("RGB")
-            img.save(buf, format=save_fmt, quality=quality, optimize=True)
-            return mime, buf.getvalue()
+            with Image.open(io.BytesIO(img_data)) as orig_img:
+                img = orig_img
+                owned: list[Image.Image] = []
+                try:
+                    # 缩放：保持比例，最长边不超过 max_size（BILINEAR + reducing_gap 兼顾清晰度与低延迟）
+                    w, h = img.size
+                    if max(w, h) > max_size:
+                        ratio = max_size / max(w, h)
+                        new_w, new_h = max(1, int(w * ratio)), max(1, int(h * ratio))
+                        img = img.resize(
+                            (new_w, new_h), Image.BILINEAR, reducing_gap=2.0
+                        )
+                        owned.append(img)
+                    # 转换格式
+                    if fmt == "WEBP":
+                        mime = "image/webp"
+                        save_fmt = "WEBP"
+                    else:
+                        mime = "image/jpeg"
+                        save_fmt = "JPEG"
+                    buf = io.BytesIO()
+                    # JPEG 不支持 alpha 通道
+                    if save_fmt == "JPEG" and img.mode in ("RGBA", "LA", "P"):
+                        img = img.convert("RGB")
+                        owned.append(img)
+                    # 关闭二遍 Huffman optimize 以免大图编码耗时翻倍（与 on_signin 保持一致）
+                    img.save(buf, format=save_fmt, quality=quality)
+                    return mime, buf.getvalue()
+                finally:
+                    for extra in owned:
+                        try:
+                            extra.close()
+                        except Exception:
+                            pass
         except Exception as e:
             logger.warning(f"图片压缩失败，使用原始数据: {e}")
             return None, img_data
@@ -1032,39 +1088,53 @@ class MyPlugin(Star):
                 logger.info(f"📦 图片 {original_kb:.1f}KB <= 目标 {target_kb}KB，无需二次压缩")
                 return url
 
-            img = Image.open(io.BytesIO(img_bytes))
-            if img.mode in ("RGBA", "LA", "P"):
-                img = img.convert("RGB")
+            with Image.open(io.BytesIO(img_bytes)) as raw_img:
+                converted = None
+                img = raw_img
+                try:
+                    if img.mode in ("RGBA", "LA", "P"):
+                        converted = img.convert("RGB")
+                        img = converted
 
-            # 二分法查找合适的 quality 值
-            lo, hi = 10, 85
-            result_bytes = img_bytes
-            while lo <= hi:
-                mid = (lo + hi) // 2
-                buf = io.BytesIO()
-                img.save(buf, format="JPEG", quality=mid, optimize=True)
-                size_kb = buf.tell() / 1024
-                if size_kb <= target_kb:
-                    result_bytes = buf.getvalue()
-                    lo = mid + 1
-                else:
-                    hi = mid - 1
+                    # 粗粒度二分查找合适的 quality（最多 ~4 次单遍编码，避免 7 次二遍 optimize 开销）
+                    lo, hi = 10, 85
+                    result_bytes = img_bytes
+                    while lo <= hi:
+                        mid = (lo + hi) // 2
+                        buf = io.BytesIO()
+                        img.save(buf, format="JPEG", quality=mid)
+                        size_kb = buf.tell() / 1024
+                        if size_kb <= target_kb:
+                            result_bytes = buf.getvalue()
+                            if hi - mid <= 4:
+                                break
+                            lo = mid + 1
+                        else:
+                            hi = mid - 1
 
-            # 如果 quality 最低还是太大，缩小尺寸
-            final_kb = len(result_bytes) / 1024
-            if final_kb > target_kb:
-                scale = 0.9
-                for _ in range(5):
-                    w, h = img.size
-                    new_w, new_h = int(w * scale), int(h * scale)
-                    resized = img.resize((new_w, new_h), Image.LANCZOS)
-                    buf = io.BytesIO()
-                    resized.save(buf, format="JPEG", quality=30, optimize=True)
-                    result_bytes = buf.getvalue()
+                    # 如果 quality 最低还是太大，缩小尺寸
                     final_kb = len(result_bytes) / 1024
-                    if final_kb <= target_kb:
-                        break
-                    scale *= 0.9
+                    if final_kb > target_kb:
+                        scale = 0.9
+                        for _ in range(5):
+                            w, h = img.size
+                            new_w, new_h = max(1, int(w * scale)), max(1, int(h * scale))
+                            with img.resize(
+                                (new_w, new_h), Image.BILINEAR, reducing_gap=2.0
+                            ) as resized:
+                                buf = io.BytesIO()
+                                resized.save(buf, format="JPEG", quality=30)
+                            result_bytes = buf.getvalue()
+                            final_kb = len(result_bytes) / 1024
+                            if final_kb <= target_kb:
+                                break
+                            scale *= 0.9
+                finally:
+                    if converted is not None:
+                        try:
+                            converted.close()
+                        except Exception:
+                            pass
 
             final_kb = len(result_bytes) / 1024
             logger.info(f"📦 二次压缩: {original_kb:.1f}KB -> {final_kb:.1f}KB (目标 {target_kb}KB)")
@@ -1160,10 +1230,30 @@ class MyPlugin(Star):
             logger.error(f"❌ 加载背景卡图失败 {card.name}: {e}")
             return ""
 
+    @staticmethod
+    def _atomic_write_json(path: Path, data, *, indent: int | None = None) -> None:
+        """原子写 JSON（同目录临时文件 + flush + fsync + os.replace）。"""
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.parent / f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp"
+        try:
+            with open(tmp, 'w', encoding='utf-8') as f:
+                if indent is None:
+                    json.dump(data, f, ensure_ascii=False, separators=(',', ':'))
+                else:
+                    json.dump(data, f, ensure_ascii=False, indent=indent)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, path)
+        except Exception:
+            try:
+                tmp.unlink(missing_ok=True)
+            except Exception:
+                pass
+            raise
+
     def _ensure_data_file(self):
         if not self.data_file.exists():
-            with open(self.data_file, 'w', encoding='utf-8') as f:
-                json.dump({}, f)
+            self._atomic_write_json(self.data_file, {})
 
     def _load_custom_config(self):
         try:
@@ -1207,8 +1297,7 @@ class MyPlugin(Star):
 
     def _save_data(self, data):
         try:
-            with open(self.data_file, 'w', encoding='utf-8') as f:
-                json.dump(data, f, ensure_ascii=False, indent=2)
+            self._atomic_write_json(self.data_file, data)
         except IOError as e:
             logger.error(f"保存签到数据失败: {e}")
 
@@ -1382,6 +1471,24 @@ class MyPlugin(Star):
         except Exception as e:
             logger.error(f"❌ 保存签到记录失败: {e}")
 
+    def _load_song_cover_base64(self, song_id: str) -> str:
+        """根据 song_id 从本地曲绘目录加载并压缩为 base64 data URI。"""
+        if not song_id:
+            return ""
+        song_dir = getattr(self, "song_dir", None)
+        if not song_dir:
+            return ""
+        for ext in (".webp", ".png", ".jpg", ".jpeg"):
+            test_path = song_dir / "images" / f"{song_id}{ext}"
+            if test_path.exists():
+                try:
+                    img_data = test_path.read_bytes()
+                    return self._image_to_base64(img_data, max_size=200, quality=50, fmt="WEBP")
+                except Exception as e:
+                    logger.warning(f"加载歌曲封面失败: {test_path} - {e}")
+                    return ""
+        return ""
+
     def _get_random_song(self):
         """使用难度相似性算法选择两首歌曲"""
         if not self.songs:
@@ -1405,24 +1512,7 @@ class MyPlugin(Star):
                 continue
 
             song_id = str(song.get("id", ""))
-
-            cover_path = None
-            used_ext = ".webp"
-            for ext in [".webp", ".png", ".jpg", ".jpeg"]:
-                test_path = self.song_dir / "images" / f"{song_id}{ext}"
-                if test_path.exists():
-                    cover_path = test_path
-                    used_ext = ext
-                    break
-
-            cover_base64 = ""
-            if cover_path:
-                try:
-                    with open(cover_path, 'rb') as f:
-                        img_data = f.read()
-                        cover_base64 = self._image_to_base64(img_data, max_size=200, quality=50, fmt="WEBP")
-                except Exception as e:
-                    logger.warning(f"加载歌曲封面失败: {cover_path} - {e}")
+            cover_base64 = self._load_song_cover_base64(song_id)
 
             cn = song.get("cn", "")
             jp = song.get("n", "未知")
@@ -1507,22 +1597,25 @@ class MyPlugin(Star):
         nickname = message_text[len("设置签到昵称"):].strip()
         if not nickname:
             yield event.plain_result("⚠️ 请提供昵称，用法：设置签到昵称 你的昵称")
+            event.stop_event()
             return
 
         user_id = event.get_sender_id()
         if not user_id:
             yield event.plain_result("⚠️ 无法获取用户ID，设置失败")
+            event.stop_event()
             return
 
         ctx_id = self._get_context_id(event)
         try:
-            if self.db.set_nickname(ctx_id, user_id, nickname):
+            if await asyncio.to_thread(self.db.set_nickname, ctx_id, user_id, nickname):
                 yield event.plain_result(f"✅ 签到昵称已设置为：{nickname}")
             else:
                 yield event.plain_result("⚠️ 设置失败，请稍后重试")
         except Exception as e:
             logger.error(f"❌ 设置签到昵称失败: {e}")
             yield event.plain_result("⚠️ 设置失败，请稍后重试")
+        event.stop_event()
 
     @filter.event_message_type(filter.EventMessageType.GROUP_MESSAGE | filter.EventMessageType.PRIVATE_MESSAGE)
     async def listen_signin(self, event: AstrMessageEvent):
@@ -1559,7 +1652,7 @@ class MyPlugin(Star):
         # 获取昵称优先级：自定义昵称 > 平台昵称 > 默认
         custom_nickname = ""
         try:
-            custom_nickname = self.db.get_nickname(ctx_id, user_id)
+            custom_nickname = await asyncio.to_thread(self.db.get_nickname, ctx_id, user_id)
         except Exception as e:
             logger.warning(f"获取自定义昵称失败: {e}")
 
@@ -1581,41 +1674,42 @@ class MyPlugin(Star):
         signed_dates = []
         
         if not is_test:
-            # 每日过期数据清理（maybe_cleanup 内部按天去重，重复调用几乎零开销）
+            # 每日过期数据清理（maybe_cleanup 内部按天去重，放到工作线程避免 VACUUM 阻塞事件循环）
             try:
-                self.db.maybe_cleanup(self.history_keep_days)
+                await asyncio.to_thread(self.db.maybe_cleanup, self.history_keep_days)
             except Exception as e:
                 logger.warning(f"⚠️ 触发每日清理失败: {e}")
 
             today = datetime.now().strftime("%Y-%m-%d")
 
             try:
-                self.db.record_checkin(ctx_id, user_id, user_name)
+                await asyncio.to_thread(self.db.record_checkin, ctx_id, user_id, user_name)
             except Exception as e:
                 logger.error(f"❌ 数据库记录签到失败: {e}")
-                self._record_signin(ctx_id, user_id, user_name)
+                await asyncio.to_thread(self._record_signin, ctx_id, user_id, user_name)
 
             logger.info(f"用户 {user_name}({user_id}) 在 {ctx_id} 签到成功")
         else:
             logger.info(f"用户 {user_name}({user_id}) 在 {ctx_id} 测试签到（不记录，不使用持久化状态）")
 
         if not is_test:
+            user_stats = {}
             try:
-                user_stats = self.db.get_user_stats(ctx_id, user_id)
+                user_stats = await asyncio.to_thread(self.db.get_user_stats, ctx_id, user_id)
                 streak_days = user_stats.get('streak', 0)
             except Exception as e:
                 logger.warning(f"从数据库获取连续签到天数失败: {e}，使用旧方法")
-                streak_days = self._calculate_streak(ctx_id, user_id)
+                streak_days = await asyncio.to_thread(self._calculate_streak, ctx_id, user_id)
 
             try:
                 signed_dates = user_stats.get('signed_dates', []) if self.config.get('show_calendar', True) else []
             except Exception as e:
                 logger.warning(f"获取签到日期失败: {e}，使用旧方法")
-                signed_dates = self._get_signed_dates_this_month(ctx_id, user_id)
+                signed_dates = await asyncio.to_thread(self._get_signed_dates_this_month, ctx_id, user_id)
 
         existing_daily_state = None
         if not is_test:
-            existing_daily_state = self.db.get_daily_state(ctx_id, user_id)
+            existing_daily_state = await asyncio.to_thread(self.db.get_daily_state, ctx_id, user_id)
 
         fortune_data = None
         songs = None
@@ -1628,19 +1722,30 @@ class MyPlugin(Star):
             }
             yi_text = existing_daily_state.get('yi_activity', '') or self._get_yi_activity()
             ji_text = existing_daily_state.get('ji_activity', '') or self._get_ji_activity()
+            song1_id = str(existing_daily_state.get('song1_id') or '')
+            song2_id = str(existing_daily_state.get('song2_id') or '')
+            song1_cover = existing_daily_state.get('song1_cover_base64', '') or ''
+            song2_cover = existing_daily_state.get('song2_cover_base64', '') or ''
+            # 新存档只保存 song_id，旧存档保留内联 base64；两种格式无缝兼容
+            if not song1_cover and song1_id:
+                song1_cover = await asyncio.to_thread(self._load_song_cover_base64, song1_id)
+            if not song2_cover and song2_id:
+                song2_cover = await asyncio.to_thread(self._load_song_cover_base64, song2_id)
             songs = [
                 {
+                    "id": song1_id,
                     "name": existing_daily_state.get('song1_name', ''),
                     "name_cn": existing_daily_state.get('song1_name_cn', ''),
-                    "cover_base64": existing_daily_state.get('song1_cover_base64', ''),
+                    "cover_base64": song1_cover,
                     "difficulty_type": existing_daily_state.get('song1_difficulty_type', ''),
                     "difficulty_level": existing_daily_state.get('song1_difficulty_level', 0),
                     "difficulty_label": existing_daily_state.get('song1_difficulty_label', '')
                 },
                 {
+                    "id": song2_id,
                     "name": existing_daily_state.get('song2_name', ''),
                     "name_cn": existing_daily_state.get('song2_name_cn', ''),
-                    "cover_base64": existing_daily_state.get('song2_cover_base64', ''),
+                    "cover_base64": song2_cover,
                     "difficulty_type": existing_daily_state.get('song2_difficulty_type', ''),
                     "difficulty_level": existing_daily_state.get('song2_difficulty_level', 0),
                     "difficulty_label": existing_daily_state.get('song2_difficulty_label', '')
@@ -1653,7 +1758,7 @@ class MyPlugin(Star):
             ji_text = self._get_ji_activity()
 
             try:
-                songs = self._get_random_song() if self.config.get('show_song_recommendation', True) else None
+                songs = await asyncio.to_thread(self._get_random_song) if self.config.get('show_song_recommendation', True) else None
             except Exception as e:
                 logger.warning(f"获取推荐歌曲失败: {e}")
                 songs = None
@@ -1668,34 +1773,42 @@ class MyPlugin(Star):
         if not character:
             logger.error("❌ 无法选择有效人物，请检查图片资源目录")
             yield event.plain_result("⚠️ 签到失败：图片资源加载异常，请联系管理员")
+            event.stop_event()
             return
 
         char_images = self._get_character_images(character)
-        bg_base64 = self._get_random_bg(character)
+        bg_base64 = await asyncio.to_thread(self._get_random_bg, character)
 
         if not is_test and not existing_daily_state:
             if fortune_data:
+                s1 = songs[0] if songs and len(songs) > 0 else {}
+                s2 = songs[1] if songs and len(songs) > 1 else {}
+                s1_id = str(s1.get('id', '') or '')
+                s2_id = str(s2.get('id', '') or '')
                 state_data = {
                     'fortune_level': fortune_data.get('level', ''),
                     'fortune_desc': fortune_data.get('desc', ''),
                     'fortune_color': fortune_data.get('color', 'neutral'),
                     'yi_activity': yi_text,
                     'ji_activity': ji_text,
-                    'song1_name': songs[0].get('name', '') if songs and len(songs) > 0 else '',
-                    'song1_name_cn': songs[0].get('name_cn', '') if songs and len(songs) > 0 else '',
-                    'song1_cover_base64': songs[0].get('cover_base64', '') if songs and len(songs) > 0 else '',
-                    'song1_difficulty_type': songs[0].get('difficulty_type', '') if songs and len(songs) > 0 else '',
-                    'song1_difficulty_level': songs[0].get('difficulty_level', 0) if songs and len(songs) > 0 else 0,
-                    'song1_difficulty_label': songs[0].get('difficulty_label', '') if songs and len(songs) > 0 else '',
-                    'song2_name': songs[1].get('name', '') if songs and len(songs) > 1 else '',
-                    'song2_name_cn': songs[1].get('name_cn', '') if songs and len(songs) > 1 else '',
-                    'song2_cover_base64': songs[1].get('cover_base64', '') if songs and len(songs) > 1 else '',
-                    'song2_difficulty_type': songs[1].get('difficulty_type', '') if songs and len(songs) > 1 else '',
-                    'song2_difficulty_level': songs[1].get('difficulty_level', 0) if songs and len(songs) > 1 else 0,
-                    'song2_difficulty_label': songs[1].get('difficulty_label', '') if songs and len(songs) > 1 else ''
+                    'song1_id': s1_id,
+                    'song1_name': s1.get('name', ''),
+                    'song1_name_cn': s1.get('name_cn', ''),
+                    # 有 song_id 时只存轻量引用，避免 SQLite 写入大体积封面 base64
+                    'song1_cover_base64': '' if s1_id else s1.get('cover_base64', ''),
+                    'song1_difficulty_type': s1.get('difficulty_type', ''),
+                    'song1_difficulty_level': s1.get('difficulty_level', 0),
+                    'song1_difficulty_label': s1.get('difficulty_label', ''),
+                    'song2_id': s2_id,
+                    'song2_name': s2.get('name', ''),
+                    'song2_name_cn': s2.get('name_cn', ''),
+                    'song2_cover_base64': '' if s2_id else s2.get('cover_base64', ''),
+                    'song2_difficulty_type': s2.get('difficulty_type', ''),
+                    'song2_difficulty_level': s2.get('difficulty_level', 0),
+                    'song2_difficulty_label': s2.get('difficulty_label', '')
                 }
                 try:
-                    self.db.save_daily_state(ctx_id, user_id, user_name, state_data)
+                    await asyncio.to_thread(self.db.save_daily_state, ctx_id, user_id, user_name, state_data)
                 except Exception as e:
                     logger.error(f"❌ 保存每日签到状态失败: {e}")
 
@@ -1714,9 +1827,10 @@ class MyPlugin(Star):
         song2 = songs[1] if songs and len(songs) >= 2 else {"name": "", "name_cn": "名称：未知歌曲", "cover_base64": "", "difficulty_type": None, "difficulty_level": None, "difficulty_label": None}
 
         try:
+            base64_font = await self._get_base64_font_async()
             render_data = {
                 "name": user_name or "用户",
-                "base64_font": getattr(self, 'base64_font', ''),
+                "base64_font": base64_font,
                 "b64bg": bg_base64,
                 "b64ok": char_images.get('ok', ''),
                 "b64yi": char_images.get('yi', ''),
@@ -1748,8 +1862,8 @@ class MyPlugin(Star):
 
             url = await self.html_render(TMPL, render_data, options=options)
 
-            # 二次压缩：确保最终图片在 100KB 左右
-            url = self._recompress_image_url(url, target_kb=100)
+            # 二次压缩：移出事件循环，避免同步 Pillow 压缩阻塞整个机器人
+            url = await asyncio.to_thread(self._recompress_image_url, url, 100)
 
             yield event.image_result(url)
 
@@ -1769,6 +1883,7 @@ class MyPlugin(Star):
                     songs, streak_days, signed_dates, character
                 )
             )
+        event.stop_event()
 
     def _build_text_signin(self, user_name, fortune_data, yi_text, ji_text,
                            songs, streak_days, signed_dates, character):
@@ -1837,6 +1952,7 @@ class SigninDatabase:
         self._lock = threading.Lock()
         self._conn_lock = threading.Lock()
         self._connections: set[sqlite3.Connection] = set()
+        self._last_cleanup_date: str = ""
         self._init_database()
         logger.info(f"✅ SQLite 数据库初始化完成: {db_path.name}")
 
@@ -1853,11 +1969,12 @@ class SigninDatabase:
             timeout=10
         )
         conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA busy_timeout=10000")
-        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA busy_timeout=5000")
         conn.execute("PRAGMA synchronous=NORMAL")
         conn.execute("PRAGMA cache_size=-2048")
         conn.execute("PRAGMA mmap_size=0")
+        conn.execute("PRAGMA temp_store=FILE")
+        conn.execute("PRAGMA journal_size_limit=67108864")
         with self._conn_lock:
             self._connections.add(conn)
         self._local.conn = conn
@@ -1865,6 +1982,7 @@ class SigninDatabase:
 
     def _init_database(self):
         with self._get_conn() as conn:
+            conn.execute("PRAGMA journal_mode=WAL")
             conn.executescript("""
                 CREATE TABLE IF NOT EXISTS users (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -1898,12 +2016,14 @@ class SigninDatabase:
                     fortune_color TEXT,
                     yi_activity TEXT,
                     ji_activity TEXT,
+                    song1_id TEXT DEFAULT '',
                     song1_name TEXT,
                     song1_name_cn TEXT,
                     song1_cover_base64 TEXT,
                     song1_difficulty_type TEXT,
                     song1_difficulty_level INTEGER,
                     song1_difficulty_label TEXT,
+                    song2_id TEXT DEFAULT '',
                     song2_name TEXT,
                     song2_name_cn TEXT,
                     song2_cover_base64 TEXT,
@@ -1918,127 +2038,187 @@ class SigninDatabase:
 
                 CREATE INDEX IF NOT EXISTS idx_checkin_date 
                     ON checkin_history(checkin_date);
-                
-                CREATE INDEX IF NOT EXISTS idx_user_ctx 
-                    ON users(ctx_id, user_id);
 
-                CREATE INDEX IF NOT EXISTS idx_daily_state_date
-                    ON daily_signin_state(user_ref, signin_date);
+                CREATE INDEX IF NOT EXISTS idx_checkin_history_user_date
+                    ON checkin_history(user_ref, checkin_date);
+
+                CREATE INDEX IF NOT EXISTS idx_daily_state_signin_date
+                    ON daily_signin_state(signin_date);
+
+                DROP INDEX IF EXISTS idx_user_ctx;
+                DROP INDEX IF EXISTS idx_daily_state_date;
 
                 CREATE TABLE IF NOT EXISTS meta (
                     key TEXT PRIMARY KEY,
                     value TEXT
                 );
             """)
-            # 兼容旧库：增量添加 nickname 列
-            try:
-                conn.execute("ALTER TABLE users ADD COLUMN nickname TEXT DEFAULT ''")
-            except sqlite3.OperationalError:
-                pass  # 列已存在
+            # 兼容旧库：增量添加 nickname 与 song_id 列
+            for table, col, ddl in (
+                ("users", "nickname", "TEXT DEFAULT ''"),
+                ("daily_signin_state", "song1_id", "TEXT DEFAULT ''"),
+                ("daily_signin_state", "song2_id", "TEXT DEFAULT ''"),
+            ):
+                try:
+                    conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {ddl}")
+                except sqlite3.OperationalError:
+                    pass  # 列已存在
             conn.commit()
 
     def migrate_from_json(self, json_data: dict):
-        from datetime import datetime
-        for ctx_id, users in json_data.items():
-            for user_id, user_data in users.items():
-                if not isinstance(user_data, dict):
+        batch_size = 200
+        pending = 0
+        with self._get_conn() as conn:
+            for ctx_id, users in json_data.items():
+                if not isinstance(users, dict):
                     continue
-                
-                username = user_data.get('username', 'Unknown')
-                last_checkin = user_data.get('last_checkin')
-                history = user_data.get('checkin_history', [])
-                
-                try:
-                    with self._get_conn() as conn:
-                        cursor = conn.execute(
+                for user_id, user_data in users.items():
+                    if not isinstance(user_data, dict):
+                        continue
+
+                    username = user_data.get('username', 'Unknown')
+                    last_checkin = user_data.get('last_checkin')
+                    history = user_data.get('checkin_history', [])
+
+                    try:
+                        conn.execute(
                             "INSERT OR IGNORE INTO users (ctx_id, user_id, username, last_checkin) VALUES (?, ?, ?, ?)",
                             (ctx_id, user_id, username, last_checkin)
                         )
-                        user_ref = cursor.lastrowid
-                        
+                        row = conn.execute(
+                            "SELECT id FROM users WHERE ctx_id = ? AND user_id = ?",
+                            (ctx_id, user_id)
+                        ).fetchone()
+                        if not row:
+                            continue
+                        user_ref = row['id']
+
                         if history and isinstance(history, list):
-                            for date_str in history:
-                                conn.execute(
-                                    "INSERT OR IGNORE INTO checkin_history (user_ref, checkin_date) VALUES (?, ?)",
-                                    (user_ref, date_str)
-                                )
-                        
-                        conn.commit()
-                except Exception as e:
-                    logger.warning(f"迁移数据失败: {user_id} - {e}")
+                            conn.executemany(
+                                "INSERT OR IGNORE INTO checkin_history (user_ref, checkin_date) VALUES (?, ?)",
+                                [(user_ref, date_str) for date_str in history]
+                            )
+                        pending += 1
+                        if pending >= batch_size:
+                            conn.commit()
+                            pending = 0
+                    except Exception as e:
+                        logger.warning(f"迁移数据失败: {user_id} - {e}")
+            if pending > 0:
+                conn.commit()
+
+    def _get_or_create_user_on_conn(
+        self, conn: sqlite3.Connection, ctx_id: str, user_id: str, username: str = ""
+    ) -> dict:
+        """在给定连接上查找或创建用户（存在且昵称未变时零写入；空 username 不覆盖已有昵称）。"""
+        row = conn.execute(
+            "SELECT * FROM users WHERE ctx_id = ? AND user_id = ?",
+            (ctx_id, user_id),
+        ).fetchone()
+        if row is None:
+            conn.execute(
+                "INSERT OR IGNORE INTO users (ctx_id, user_id, username) VALUES (?, ?, ?)",
+                (ctx_id, user_id, username),
+            )
+            row = conn.execute(
+                "SELECT * FROM users WHERE ctx_id = ? AND user_id = ?",
+                (ctx_id, user_id),
+            ).fetchone()
+        elif username and row['username'] != username:
+            conn.execute(
+                "UPDATE users SET username = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+                (username, row['id']),
+            )
+            user_dict = dict(row)
+            user_dict['username'] = username
+            return user_dict
+        return dict(row) if row else {}
 
     def get_or_create_user(self, ctx_id: str, user_id: str, username: str = "") -> dict:
         with self._get_conn() as conn:
-            conn.execute(
-                "INSERT OR IGNORE INTO users (ctx_id, user_id, username) VALUES (?, ?, ?)",
-                (ctx_id, user_id, username)
-            )
-            
-            row = conn.execute(
-                "SELECT * FROM users WHERE ctx_id = ? AND user_id = ?",
-                (ctx_id, user_id)
-            ).fetchone()
-            
-            if row and row['username'] != username:
-                conn.execute(
-                    "UPDATE users SET username = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
-                    (username, row['id'])
-                )
-                conn.commit()
-            
-            return dict(row) if row else {}
+            return self._get_or_create_user_on_conn(conn, ctx_id, user_id, username)
 
     def set_nickname(self, ctx_id: str, user_id: str, nickname: str) -> bool:
         """设置用户签到昵称"""
         with self._get_conn() as conn:
-            user = self.get_or_create_user(ctx_id, user_id)
+            user = self._get_or_create_user_on_conn(conn, ctx_id, user_id)
             if not user:
                 return False
             conn.execute(
                 "UPDATE users SET nickname = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
                 (nickname, user['id'])
             )
-            conn.commit()
             return True
 
     def get_nickname(self, ctx_id: str, user_id: str) -> str:
         """获取用户自定义昵称，未设置返回空字符串"""
-        with self._get_conn() as conn:
-            row = conn.execute(
-                "SELECT nickname FROM users WHERE ctx_id = ? AND user_id = ?",
-                (ctx_id, user_id)
-            ).fetchone()
-            return row['nickname'] if row and row['nickname'] else ''
+        conn = self._get_conn()
+        row = conn.execute(
+            "SELECT nickname FROM users WHERE ctx_id = ? AND user_id = ?",
+            (ctx_id, user_id)
+        ).fetchone()
+        return row['nickname'] if row and row['nickname'] else ''
+
+    @staticmethod
+    def _compute_streaks_from_dates(dates_asc: list[str], today_date) -> tuple[int, int]:
+        """单次遍历有序日期列表计算 (当前连续天数, 历史最长连续天数)，O(N) 无二次查库。"""
+        if not dates_asc:
+            return 0, 0
+        date_set = set(dates_asc)
+        streak = 0
+        for i in range(len(dates_asc)):
+            expected = (today_date - timedelta(days=i)).strftime("%Y-%m-%d")
+            if expected in date_set:
+                streak += 1
+            else:
+                break
+
+        max_streak = 1
+        current_streak = 1
+        prev = datetime.strptime(dates_asc[0], "%Y-%m-%d").date()
+        for date_str in dates_asc[1:]:
+            curr = datetime.strptime(date_str, "%Y-%m-%d").date()
+            if (curr - prev).days == 1:
+                current_streak += 1
+                if current_streak > max_streak:
+                    max_streak = current_streak
+            else:
+                current_streak = 1
+            prev = curr
+        return streak, max_streak
 
     def record_checkin(self, ctx_id: str, user_id: str, username: str) -> bool:
-        today = datetime.now().strftime("%Y-%m-%d")
-        
+        now = datetime.now()
+        today = now.strftime("%Y-%m-%d")
+
         with self._get_conn() as conn:
-            user = self.get_or_create_user(ctx_id, user_id, username)
-            
+            user = self._get_or_create_user_on_conn(conn, ctx_id, user_id, username)
             if not user:
                 return False
-            
+
             existing = conn.execute(
                 "SELECT id FROM checkin_history WHERE user_ref = ? AND checkin_date = ?",
                 (user['id'], today)
             ).fetchone()
-            
             if existing:
                 return False
-            
+
             conn.execute(
                 "INSERT INTO checkin_history (user_ref, checkin_date) VALUES (?, ?)",
                 (user['id'], today)
             )
-            
-            streak = self._calculate_streak(user['id'])
-            # 只有当天没有记录时才会走到这里，+1 即为准确的累计次数；
-            # 不再从 checkin_history 重算，避免清理历史后累计次数缩水
+
+            dates_asc = [
+                r[0]
+                for r in conn.execute(
+                    "SELECT checkin_date FROM checkin_history WHERE user_ref = ? ORDER BY checkin_date ASC",
+                    (user['id'],),
+                ).fetchall()
+                if r[0]
+            ]
+            streak, max_streak = self._compute_streaks_from_dates(dates_asc, now.date())
             total = (user.get('total_checkins', 0) or 0) + 1
-            
-            max_streak = self._calculate_max_streak(user['id'])
-            
+
             conn.execute("""
                 UPDATE users SET
                     last_checkin = ?,
@@ -2048,64 +2228,52 @@ class SigninDatabase:
                     updated_at = CURRENT_TIMESTAMP
                 WHERE id = ?
             """, (today, total, streak, max_streak, user['id']))
-            
-            conn.commit()
+
             logger.info(f"✅ 签到记录已保存到数据库: {username}({user_id}) @ {ctx_id}")
             return True
 
     def _calculate_streak(self, user_id: int) -> int:
-        with self._get_conn() as conn:
-            dates = sorted([
-                r[0] for r in conn.execute(
-                    "SELECT checkin_date FROM checkin_history WHERE user_ref = ? ORDER BY checkin_date DESC LIMIT 365",
-                    (user_id,)
-                ).fetchall()
-            ], reverse=True)
-            
-            if not dates:
-                return 0
-            
-            streak = 0
-            today = datetime.now().date()
-            
-            for i in range(len(dates)):
-                expected = (today - timedelta(days=i)).strftime("%Y-%m-%d")
-                if expected in dates:
-                    streak += 1
-                else:
-                    break
-            
-            return streak
+        conn = self._get_conn()
+        dates = [
+            r[0] for r in conn.execute(
+                "SELECT checkin_date FROM checkin_history WHERE user_ref = ? ORDER BY checkin_date DESC LIMIT 365",
+                (user_id,)
+            ).fetchall()
+            if r[0]
+        ]
+        if not dates:
+            return 0
+        date_set = set(dates)
+        streak = 0
+        today = datetime.now().date()
+        for i in range(len(dates)):
+            if (today - timedelta(days=i)).strftime("%Y-%m-%d") in date_set:
+                streak += 1
+            else:
+                break
+        return streak
 
     def _calculate_max_streak(self, user_id: int) -> int:
-        with self._get_conn() as conn:
-            dates = sorted([r[0] for r in conn.execute(
+        conn = self._get_conn()
+        dates = [
+            r[0] for r in conn.execute(
                 "SELECT checkin_date FROM checkin_history WHERE user_ref = ? ORDER BY checkin_date ASC",
                 (user_id,)
-            ).fetchall()])
-            
-            if not dates:
-                return 0
-            
-            max_streak = 1
-            current_streak = 1
-            
-            for i in range(1, len(dates)):
-                prev = datetime.strptime(dates[i-1], "%Y-%m-%d").date()
-                curr = datetime.strptime(dates[i], "%Y-%m-%d").date()
-                
-                if (curr - prev).days == 1:
-                    current_streak += 1
-                    max_streak = max(max_streak, current_streak)
-                else:
-                    current_streak = 1
-            
-            return max_streak
+            ).fetchall()
+            if r[0]
+        ]
+        if not dates:
+            return 0
+        _, max_streak = self._compute_streaks_from_dates(dates, datetime.now().date())
+        return max_streak
 
     def get_user_stats(self, ctx_id: str, user_id: str) -> dict:
-        user = self.get_or_create_user(ctx_id, user_id)
-        
-        if not user:
+        conn = self._get_conn()
+        row = conn.execute(
+            "SELECT * FROM users WHERE ctx_id = ? AND user_id = ?",
+            (ctx_id, user_id),
+        ).fetchone()
+        if not row:
             return {
                 'streak': 0,
                 'total': 0,
@@ -2113,29 +2281,34 @@ class SigninDatabase:
                 'signed_dates': [],
                 'is_signed_today': False
             }
-        
-        today = datetime.now().strftime("%Y-%m-%d")
-        
-        with self._get_conn() as conn:
-            is_signed = conn.execute(
-                "SELECT id FROM checkin_history WHERE user_ref = ? AND checkin_date = ?",
-                (user['id'], today)
-            ).fetchone() is not None
-            
-            signed_dates = [
-                int(r[0].split("-")[2]) for r in conn.execute(
-                    "SELECT checkin_date FROM checkin_history WHERE user_ref = ? AND checkin_date LIKE ? ORDER BY checkin_date",
-                    (user['id'], f"{datetime.now().strftime('%Y-%m')}%")
-                ).fetchall() if r[0]
-            ]
-            
-            return {
-                'streak': user.get('current_streak', 0) + (1 if is_signed else 0),
-                'total': user.get('total_checkins', 0) + (1 if is_signed else 0),
-                'max_streak': user.get('max_streak', 0),
-                'signed_dates': signed_dates,
-                'is_signed_today': is_signed
-            }
+        user = dict(row)
+        now = datetime.now()
+        today = now.strftime("%Y-%m-%d")
+        month_start = now.strftime("%Y-%m-01")
+        if now.month == 12:
+            next_month_start = f"{now.year + 1:04d}-01-01"
+        else:
+            next_month_start = f"{now.year:04d}-{now.month + 1:02d}-01"
+
+        month_dates = [
+            r[0] for r in conn.execute(
+                "SELECT checkin_date FROM checkin_history "
+                "WHERE user_ref = ? AND checkin_date >= ? AND checkin_date < ? "
+                "ORDER BY checkin_date",
+                (user['id'], month_start, next_month_start),
+            ).fetchall()
+            if r[0]
+        ]
+        is_signed = today in month_dates
+        signed_dates = [int(d.split("-")[2]) for d in month_dates]
+
+        return {
+            'streak': user.get('current_streak', 0) + (1 if is_signed else 0),
+            'total': user.get('total_checkins', 0) + (1 if is_signed else 0),
+            'max_streak': user.get('max_streak', 0),
+            'signed_dates': signed_dates,
+            'is_signed_today': is_signed
+        }
 
     def save_daily_state(self, ctx_id: str, user_id: str, username: str, state_data: dict) -> bool:
         today = datetime.now().strftime("%Y-%m-%d")
@@ -2150,12 +2323,12 @@ class SigninDatabase:
                 INSERT OR REPLACE INTO daily_signin_state 
                     (user_ref, signin_date, fortune_level, fortune_desc, fortune_color, 
                      yi_activity, ji_activity, 
-                     song1_name, song1_name_cn, song1_cover_base64,
+                     song1_id, song1_name, song1_name_cn, song1_cover_base64,
                      song1_difficulty_type, song1_difficulty_level, song1_difficulty_label,
-                     song2_name, song2_name_cn, song2_cover_base64,
+                     song2_id, song2_name, song2_name_cn, song2_cover_base64,
                      song2_difficulty_type, song2_difficulty_level, song2_difficulty_label,
                      updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
             """, (
                 user['id'], today,
                 state_data.get('fortune_level', ''),
@@ -2163,12 +2336,14 @@ class SigninDatabase:
                 state_data.get('fortune_color', 'neutral'),
                 state_data.get('yi_activity', ''),
                 state_data.get('ji_activity', ''),
+                state_data.get('song1_id', ''),
                 state_data.get('song1_name', ''),
                 state_data.get('song1_name_cn', ''),
                 state_data.get('song1_cover_base64', ''),
                 state_data.get('song1_difficulty_type', ''),
                 state_data.get('song1_difficulty_level', 0),
                 state_data.get('song1_difficulty_label', ''),
+                state_data.get('song2_id', ''),
                 state_data.get('song2_name', ''),
                 state_data.get('song2_name_cn', ''),
                 state_data.get('song2_cover_base64', ''),
@@ -2242,37 +2417,46 @@ class SigninDatabase:
 
     def _vacuum_if_needed(self, min_free_pages: int = 256):
         """在后台线程中执行：有空闲页时回收磁盘空间（256 页 ≈ 1MB）"""
+        vacuumed = False
         try:
             conn = self._get_conn()
             free_pages = conn.execute("PRAGMA freelist_count").fetchone()[0]
             if free_pages >= min_free_pages:
                 conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
                 conn.execute("VACUUM")
+                vacuumed = True
                 logger.info(f"🧹 数据库空间回收完成（VACUUM 释放 {free_pages} 页）")
         except Exception as e:
             logger.warning(f"⚠️ 数据库空间回收失败: {e}")
         finally:
-            self.close_current_thread()
+            if vacuumed:
+                self.close_current_thread()
 
     def maybe_cleanup(self, keep_days: int = 365):
         """每天最多执行一次过期数据清理，删除后安全回收文件空间。
 
-        通过 meta 表记录上次清理日期，进程重启后不会重复执行当天的清理。
+        内存缓存 _last_cleanup_date + meta 表双层去重：同日重复调用零 SQLite/连接开销，
+        不再无条件拆毁线程池复用连接（所有连接均由 terminate() -> close() 统一释放）。
         """
         today = datetime.now().strftime("%Y-%m-%d")
-        try:
-            if self.get_meta('last_cleanup_date') == today:
+        if self._last_cleanup_date == today:
+            return
+        with self._lock:
+            if self._last_cleanup_date == today:
                 return
+            try:
+                if self.get_meta('last_cleanup_date') == today:
+                    self._last_cleanup_date = today
+                    return
 
-            deleted = self.cleanup_old_data(keep_days)
-            self.set_meta('last_cleanup_date', today)
-            if deleted > 0:
-                logger.info(f"🧹 数据库每日清理完成，删除 {deleted} 条过期记录")
-            self._vacuum_if_needed()
-        except Exception as e:
-            logger.warning(f"⚠️ 数据库每日清理失败: {e}")
-        finally:
-            self.close_current_thread()
+                deleted = self.cleanup_old_data(keep_days)
+                self.set_meta('last_cleanup_date', today)
+                self._last_cleanup_date = today
+                if deleted > 0:
+                    logger.info(f"🧹 数据库每日清理完成，删除 {deleted} 条过期记录")
+                self._vacuum_if_needed()
+            except Exception as e:
+                logger.warning(f"⚠️ 数据库每日清理失败: {e}")
 
     def close_current_thread(self):
         """只关闭当前线程持有的连接并从注册表移除。"""
