@@ -638,8 +638,21 @@ TMPL = """
             document.getElementById('datetime').textContent = formattedDate;
         }
 
-        const goodFortunes = ['追新番', '画同人', '做手书', '参加漫展', '写同人小说', '学习声优', '打游戏', '社区互助','做攻略', '参加社团', '学习绘画', '参加同人展', '分享资源', '关注公益', '练习日语', '整理收藏','看动漫', '听OST', '收集周边', '研究设定', 'cosplay', '配音练习', '剪辑AMV', '制作MAD'];
-        const badFortunes = ['沉迷抽卡', '挖坑不填', '刷无用番', '熬夜追更', '沉迷弹幕', '过度氪金', '网暴同好', '弃坑不交', '沉迷游戏','刷无意义弹幕', '过度磕CP', '沉迷虚拟恋爱', '盗版成瘾', '无节制追星', '忽视健康', '网络争吵', '囤积周边','毒唯行为', '引战', '剧透未看番', '滥用表情包', '刷存在感', '跟风黑角色'];
+        const goodFortunes = [
+            '收歌AP', '推分FC', '单抽出彩', '十连双彩', '清体防爆', '冲活动榜',
+            '打协作车', '练交互段', '越级打歌', '清每日挑战', '存石等限定', '养推卡面',
+            '换看板装扮', '补活动剧情', '听术力口', '单曲循环', '看虚拟演出', '逛世界闲聊',
+            '喝杯奶茶', '吃顿好的', '吃块甜点', '泡杯热茶', '早睡早起', '午睡充电',
+            '散步吹风', '听歌摸鱼', '追更番剧', '整理歌单', '画张摸鱼', '逛街买谷',
+            '撸猫吸狗', '看场电影', '随手拍照', '放空发呆', '晒晒太阳', '约友开黑'
+        ];
+        const badFortunes = [
+            '头铁硬抽', '盲目下井', '上头补井', '手冷强打', '手癖硬刚', '尾杀断连',
+            '乱调流速', '切歌跳车', '满火忘清', '断触掉键', '忘换编队', '漏领签到',
+            '低电开打', '裸连进房', '错点抽卡', '公放社死', '贴膜反光', '残血硬撑',
+            '熬夜爆肝', '冲动吃谷', '空腹喝冰', '深夜点宵夜', '忘带雨伞', '赖床迟到',
+            '摸鱼被抓', '忘了存盘', '立Flag', '拖延摆烂', '电量告急', '躺平刷屏'
+        ];
 
         const fortuneData = [
             { level: '大吉', desc: '最最顺!😎', color: 'good', weight: 5 },
@@ -850,19 +863,34 @@ class MyPlugin(Star):
                     logger.error(f"❌ 同步默认资源 {subdir}/ 失败: {e}")
                 continue
 
-            # 增量同步：只复制新增的文件/目录
+            # 增量同步：递归复制新增的文件/目录（绝不覆盖已存在文件）
             for item in src.iterdir():
                 dst_item = dst / item.name
-                if dst_item.exists():
-                    continue
-                try:
-                    if item.is_dir():
-                        shutil.copytree(item, dst_item)
-                    else:
-                        shutil.copy2(item, dst_item)
-                    logger.info(f"📦 增量同步: {subdir}/{item.name}")
-                except Exception as e:
-                    logger.error(f"❌ 增量同步失败 {item.name}: {e}")
+                if not dst_item.exists():
+                    try:
+                        if item.is_dir():
+                            shutil.copytree(item, dst_item)
+                        else:
+                            shutil.copy2(item, dst_item)
+                        logger.info(f"📦 增量同步: {subdir}/{item.name}")
+                    except Exception as e:
+                        logger.error(f"❌ 增量同步失败 {item.name}: {e}")
+                elif item.is_dir() and dst_item.is_dir():
+                    copied = 0
+                    for sub_file in item.rglob("*"):
+                        rel = sub_file.relative_to(item)
+                        dst_sub = dst_item / rel
+                        try:
+                            if sub_file.is_dir():
+                                dst_sub.mkdir(parents=True, exist_ok=True)
+                            elif not dst_sub.exists():
+                                dst_sub.parent.mkdir(parents=True, exist_ok=True)
+                                shutil.copy2(sub_file, dst_sub)
+                                copied += 1
+                        except Exception as e:
+                            logger.error(f"❌ 增量同步失败 {subdir}/{item.name}/{rel}: {e}")
+                    if copied > 0:
+                        logger.info(f"📦 增量同步: {subdir}/{item.name} (+{copied} 个文件)")
 
     def _compress_image(self, img_data: bytes, max_size: int = 800, quality: int = 75, fmt: str = "WEBP") -> tuple[str, bytes]:
         """压缩图片：缩放 + 转格式，返回 (mime_type, compressed_bytes)"""
@@ -1362,28 +1390,23 @@ class MyPlugin(Star):
     def _get_yi_activity(self) -> str:
         """获取宜活动"""
         good_fortunes = [
-            '追新番', '画同人', '做手书', '参加漫展', '写同人小说', '学习声优', '打游戏', '社区互助',
-            '做攻略', '参加社团', '学习绘画', '参加同人展', '分享资源', '关注公益', '练习日语', '整理收藏',
-            '看动漫', '听OST', '收集周边', '研究设定', 'cosplay', '配音练习', '剪辑AMV',
-            '早起锻炼', '阅读好书', '整理房间', '学习新技能', '写日记', '拍照记录', '打歌',
-            '冲榜', '陪伴家人', '户外散步', '听音乐', '练习乐器', '烘焙甜点', '种植花草',
-            '练习书法', '拼图游戏', '整理相册', '尝试新餐厅',
-            '给好友写信', '制定计划', '跑步运动',
-            '参观博物馆', '逛书店', '手工DIY', '整理衣橱', '学习摄影',
-            '看演唱会', '参加读书会', '整理笔记',
-            '做志愿者', '学习舞蹈', '玩桌游',
-            '学习烹饪', '品咖啡', '逛花市', '看日出',
-            '整理音乐列表',
-            '写短篇小说', '学习插花', '制作手账'
+            '收歌AP', '推分FC', '单抽出彩', '十连双彩', '清体防爆', '冲活动榜',
+            '打协作车', '练交互段', '越级打歌', '清每日挑战', '存石等限定', '养推卡面',
+            '换看板装扮', '补活动剧情', '听术力口', '单曲循环', '看虚拟演出', '逛世界闲聊',
+            '喝杯奶茶', '吃顿好的', '吃块甜点', '泡杯热茶', '早睡早起', '午睡充电',
+            '散步吹风', '听歌摸鱼', '追更番剧', '整理歌单', '画张摸鱼', '逛街买谷',
+            '撸猫吸狗', '看场电影', '随手拍照', '放空发呆', '晒晒太阳', '约友开黑'
         ]
         return random.choice(good_fortunes)
 
     def _get_ji_activity(self) -> str:
         """获取忌活动"""
         bad_fortunes = [
-            '沉迷抽卡', '挖坑不填', '刷无用番', '熬夜追更', '沉迷弹幕', '过度氪金', '网暴同好', '弃坑不交', '沉迷游戏',
-            '刷无意义弹幕', '过度磕CP', '沉迷虚拟恋爱', '盗版成瘾', '无节制追星', '忽视健康', '网络争吵', '囤积周边',
-            '毒唯行为', '引战', '剧透未看番', '滥用表情包', '刷存在感', '跟风黑角色'
+            '头铁硬抽', '盲目下井', '上头补井', '手冷强打', '手癖硬刚', '尾杀断连',
+            '乱调流速', '切歌跳车', '满火忘清', '断触掉键', '忘换编队', '漏领签到',
+            '低电开打', '裸连进房', '错点抽卡', '公放社死', '贴膜反光', '残血硬撑',
+            '熬夜爆肝', '冲动吃谷', '空腹喝冰', '深夜点宵夜', '忘带雨伞', '赖床迟到',
+            '摸鱼被抓', '忘了存盘', '立Flag', '拖延摆烂', '电量告急', '躺平刷屏'
         ]
         return random.choice(bad_fortunes)
 
