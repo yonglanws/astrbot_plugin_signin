@@ -1,3 +1,4 @@
+import asyncio
 import os
 import base64
 import random
@@ -5,6 +6,7 @@ import secrets
 import shutil
 import sqlite3
 import threading
+import time
 import io
 from PIL import Image
 from astrbot.api.event import filter, AstrMessageEvent, MessageEventResult
@@ -759,28 +761,113 @@ class MyPlugin(Star):
         except Exception as e:
             logger.warning(f"⚠️ 数据迁移失败（可忽略）: {e}")
 
-        # 启动时在后台执行一次每日清理（删除过期数据并回收空间），不阻塞加载
+        # 后台清理任务移至 initialize()，避免同步 __init__ 内启动游离线程
         self.history_keep_days = int(self.config.get('history_keep_days', 365) or 365)
-        threading.Thread(
-            target=self.db.maybe_cleanup,
-            args=(self.history_keep_days,),
-            name="signin-db-startup-cleanup",
-            daemon=True
-        ).start()
+        self._stop_event = threading.Event()
+        self._bg_tasks: set[asyncio.Task] = set()
 
-        font_path = self.plugin_dir / "MiSans-Medium.ttf"
-        if font_path.exists():
-            with open(font_path, 'rb') as f:
-                self.base64_font = base64.b64encode(f.read()).decode('utf-8')
-            logger.info("✅ 成功加载 MiSans-Medium.ttf 字体")
+        # 字体采用按需短 TTL 缓存（60s 空闲自动释放），不在 __init__ 永久常驻 ~10 MiB base64
+        self._font_path = self.plugin_dir / "MiSans-Medium.ttf"
+        self._font_cache_ttl = 60.0
+        self._font_cache_lock = threading.Lock()
+        self._font_b64_cache = ""
+        self._font_cache_expire_at = 0.0
+        self._font_evict_handle = None
+        if self._font_path.exists():
+            logger.info("✅ 检测到 MiSans-Medium.ttf 字体（按需加载）")
         else:
-            self.base64_font = ""
             logger.warning("⚠️ 未找到 MiSans-Medium.ttf 字体文件，将使用系统默认字体")
 
         self._load_images_base64()
         self._load_character_metadata()
 
         logger.info(f"📝 插件配置已加载 - 签到指令: {self.config.get('sign_in_command', '签到')}")
+
+    async def initialize(self):
+        """异步初始化：在事件循环就绪后安排一次性每日清理，受 terminate() 控制。"""
+        self._stop_event.clear()
+        task = asyncio.create_task(self._run_startup_cleanup())
+        self._bg_tasks.add(task)
+        task.add_done_callback(self._bg_tasks.discard)
+
+    async def _run_startup_cleanup(self):
+        try:
+            await asyncio.sleep(5.0)
+            if self._stop_event.is_set():
+                return
+            await asyncio.to_thread(self.db.maybe_cleanup, self.history_keep_days)
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            logger.warning(f"⚠️ 启动清理任务异常: {e}")
+
+    def _evict_expired_font_cache(self):
+        with self._font_cache_lock:
+            self._font_evict_handle = None
+            if self._font_b64_cache and time.monotonic() >= self._font_cache_expire_at:
+                self._font_b64_cache = ""
+                self._font_cache_expire_at = 0.0
+
+    def _clear_font_cache(self):
+        with self._font_cache_lock:
+            if self._font_evict_handle is not None:
+                try:
+                    self._font_evict_handle.cancel()
+                except Exception:
+                    pass
+                self._font_evict_handle = None
+            self._font_b64_cache = ""
+            self._font_cache_expire_at = 0.0
+
+    def _get_base64_font(self) -> str:
+        now = time.monotonic()
+        with self._font_cache_lock:
+            if self._font_b64_cache and now < self._font_cache_expire_at:
+                return self._font_b64_cache
+        font_path = getattr(self, "_font_path", None)
+        if font_path is None:
+            plugin_dir = getattr(self, "plugin_dir", None)
+            font_path = (plugin_dir / "MiSans-Medium.ttf") if plugin_dir else None
+        if not font_path or not font_path.exists():
+            return ""
+        try:
+            encoded = base64.b64encode(font_path.read_bytes()).decode("utf-8")
+        except OSError as e:
+            logger.warning(f"⚠️ 读取 MiSans-Medium.ttf 失败: {e}")
+            return ""
+        expire_at = time.monotonic() + float(getattr(self, "_font_cache_ttl", 60.0))
+        with self._font_cache_lock:
+            self._font_b64_cache = encoded
+            self._font_cache_expire_at = expire_at
+            if self._font_evict_handle is not None:
+                try:
+                    self._font_evict_handle.cancel()
+                except Exception:
+                    pass
+                self._font_evict_handle = None
+            try:
+                loop = asyncio.get_running_loop()
+                self._font_evict_handle = loop.call_later(
+                    float(getattr(self, "_font_cache_ttl", 60.0)) + 0.5,
+                    self._evict_expired_font_cache,
+                )
+            except RuntimeError:
+                pass
+        return encoded
+
+    @property
+    def base64_font(self) -> str:
+        return self._get_base64_font()
+
+    @base64_font.setter
+    def base64_font(self, value: str) -> None:
+        with self._font_cache_lock:
+            self._font_b64_cache = value or ""
+            self._font_cache_expire_at = (
+                time.monotonic() + float(getattr(self, "_font_cache_ttl", 60.0))
+                if value
+                else 0.0
+            )
 
     def _load_character_metadata(self):
         """加载角色元数据，构建名称/别名到目录名的映射"""
@@ -1716,11 +1803,26 @@ class MyPlugin(Star):
         return "\n".join(lines)
 
     async def terminate(self):
-        # 关闭数据库连接
+        if hasattr(self, "_stop_event"):
+            self._stop_event.set()
+        bg_tasks = list(getattr(self, "_bg_tasks", ()))
+        for task in bg_tasks:
+            if not task.done():
+                task.cancel()
+        if bg_tasks:
+            await asyncio.gather(*bg_tasks, return_exceptions=True)
+            self._bg_tasks.clear()
+        if hasattr(self, "_clear_font_cache"):
+            self._clear_font_cache()
+        if hasattr(self, "character_images"):
+            self.character_images.clear()
+        if hasattr(self, "character_cards"):
+            self.character_cards.clear()
+        # 关闭所有线程上登记的 SQLite 连接
         if hasattr(self, 'db'):
             try:
                 self.db.close()
-                logger.info("✅ SQLite数据库连接已关闭")
+                logger.info("✅ SQLite数据库连接已全部关闭")
             except Exception as e:
                 logger.warning(f"关闭数据库连接失败: {e}")
         logger.info("增强版签到插件已停止")
@@ -1728,26 +1830,38 @@ class MyPlugin(Star):
 
 class SigninDatabase:
     """SQLite 数据库管理器 - 高性能签到数据存储"""
-    
+
     def __init__(self, db_path: Path):
         self.db_path = db_path
         self._local = threading.local()
         self._lock = threading.Lock()
+        self._conn_lock = threading.Lock()
+        self._connections: set[sqlite3.Connection] = set()
         self._init_database()
         logger.info(f"✅ SQLite 数据库初始化完成: {db_path.name}")
 
     def _get_conn(self) -> sqlite3.Connection:
-        if not hasattr(self._local, 'conn') or self._local.conn is None:
-            self._local.conn = sqlite3.connect(
-                str(self.db_path),
-                check_same_thread=False,
-                timeout=10
-            )
-            self._local.conn.row_factory = sqlite3.Row
-            self._local.conn.execute("PRAGMA journal_mode=WAL")
-            self._local.conn.execute("PRAGMA synchronous=NORMAL")
-            self._local.conn.execute("PRAGMA cache_size=-64000")
-        return self._local.conn
+        conn = getattr(self._local, 'conn', None)
+        if conn is not None:
+            with self._conn_lock:
+                if conn in self._connections:
+                    return conn
+            self._local.conn = None
+        conn = sqlite3.connect(
+            str(self.db_path),
+            check_same_thread=False,
+            timeout=10
+        )
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA busy_timeout=10000")
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA synchronous=NORMAL")
+        conn.execute("PRAGMA cache_size=-2048")
+        conn.execute("PRAGMA mmap_size=0")
+        with self._conn_lock:
+            self._connections.add(conn)
+        self._local.conn = conn
+        return conn
 
     def _init_database(self):
         with self._get_conn() as conn:
@@ -2138,32 +2252,49 @@ class SigninDatabase:
         except Exception as e:
             logger.warning(f"⚠️ 数据库空间回收失败: {e}")
         finally:
-            self.close()
+            self.close_current_thread()
 
     def maybe_cleanup(self, keep_days: int = 365):
-        """每天最多执行一次过期数据清理，删除后异步回收文件空间。
+        """每天最多执行一次过期数据清理，删除后安全回收文件空间。
 
         通过 meta 表记录上次清理日期，进程重启后不会重复执行当天的清理。
         """
         today = datetime.now().strftime("%Y-%m-%d")
-        if self.get_meta('last_cleanup_date') == today:
-            return
-
         try:
+            if self.get_meta('last_cleanup_date') == today:
+                return
+
             deleted = self.cleanup_old_data(keep_days)
             self.set_meta('last_cleanup_date', today)
             if deleted > 0:
                 logger.info(f"🧹 数据库每日清理完成，删除 {deleted} 条过期记录")
-            threading.Thread(
-                target=self._vacuum_if_needed,
-                name="signin-db-vacuum",
-                daemon=True
-            ).start()
+            self._vacuum_if_needed()
         except Exception as e:
             logger.warning(f"⚠️ 数据库每日清理失败: {e}")
+        finally:
+            self.close_current_thread()
+
+    def close_current_thread(self):
+        """只关闭当前线程持有的连接并从注册表移除。"""
+        conn = getattr(self._local, 'conn', None)
+        self._local.conn = None
+        if conn is not None:
+            with self._conn_lock:
+                self._connections.discard(conn)
+            try:
+                conn.close()
+            except Exception:
+                pass
 
     def close(self):
-        if hasattr(self._local, 'conn') and self._local.conn:
-            self._local.conn.close()
-            self._local.conn = None
+        """关闭所有线程登记过的 SQLite 连接，防止热重载泄漏 FD 与页缓存。"""
+        with self._conn_lock:
+            conns = list(self._connections)
+            self._connections.clear()
+        self._local.conn = None
+        for conn in conns:
+            try:
+                conn.close()
+            except Exception:
+                pass
 
