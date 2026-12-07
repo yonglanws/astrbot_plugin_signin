@@ -131,12 +131,14 @@ TMPL = """
     <meta name="viewport" content="width=2400, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
     <title>签到成功</title>
     <style>
+        {% if font_src %}
         @font-face {
             font-family: 'MiSans';
-            src: url(data:font/ttf;base64,{{base64_font}}) format('truetype');
+            src: url({{font_src}});
             font-weight: 500;
             font-style: normal;
         }
+        {% endif %}
 
         * {
             margin: 0;
@@ -768,17 +770,23 @@ class MyPlugin(Star):
         self._stop_event = threading.Event()
         self._bg_tasks: set[asyncio.Task] = set()
 
-        # 字体采用按需短 TTL 缓存（60s 空闲自动释放），不在 __init__ 永久常驻 ~10 MiB base64
+        # 字体采用按需短 TTL 缓存（60s 空闲自动释放），不在 __init__ 永久常驻 base64。
+        # 优先使用 res/misans-subset.b64.txt（WOFF2 子集，~1.8 MB），
+        # 老部署没有子集时回退到完整 MiSans-Medium.ttf（~10.3 MB base64）。
         self._font_path = self.plugin_dir / "MiSans-Medium.ttf"
+        self._font_subset_path = self.plugin_dir / "res" / "misans-subset.b64.txt"
         self._font_cache_ttl = 60.0
         self._font_cache_lock = threading.Lock()
         self._font_b64_cache = ""
+        self._font_payload_format = ""
         self._font_cache_expire_at = 0.0
         self._font_evict_handle = None
-        if self._font_path.exists():
+        if self._font_subset_path.is_file() and self._font_subset_path.stat().st_size > 0:
+            logger.info("✅ 检测到 MiSans 子集字体（按需加载）")
+        elif self._font_path.exists():
             logger.info("✅ 检测到 MiSans-Medium.ttf 字体（按需加载）")
         else:
-            logger.warning("⚠️ 未找到 MiSans-Medium.ttf 字体文件，将使用系统默认字体")
+            logger.warning("⚠️ 未找到 MiSans 字体文件，将使用系统默认字体")
 
         self._load_images_base64()
         self._load_character_metadata()
@@ -808,6 +816,7 @@ class MyPlugin(Star):
             self._font_evict_handle = None
             if self._font_b64_cache and time.monotonic() >= self._font_cache_expire_at:
                 self._font_b64_cache = ""
+                self._font_payload_format = ""
                 self._font_cache_expire_at = 0.0
 
     def _clear_font_cache(self):
@@ -819,83 +828,90 @@ class MyPlugin(Star):
                     pass
                 self._font_evict_handle = None
             self._font_b64_cache = ""
+            self._font_payload_format = ""
             self._font_cache_expire_at = 0.0
+
+    def _read_font_payload(self) -> tuple[str, str]:
+        """Return (base64_payload, data_uri_subtype), preferring the bundled subset.
+
+        The subset ships as base64 text (WOFF2), so it can be inserted into the
+        page without a runtime encode. Older deployments without ``res/`` still
+        fall back to the full TTF at the plugin root.
+        """
+        subset_path = getattr(self, "_font_subset_path", None)
+        if subset_path is not None:
+            try:
+                if subset_path.is_file() and subset_path.stat().st_size > 0:
+                    payload = subset_path.read_text(encoding="ascii").strip()
+                    if payload:
+                        return payload, "woff2"
+            except (OSError, UnicodeDecodeError) as e:
+                logger.warning(f"⚠️ 读取 MiSans 子集失败: {e}")
+
+        font_path = getattr(self, "_font_path", None)
+        if font_path is None:
+            plugin_dir = getattr(self, "plugin_dir", None)
+            font_path = (plugin_dir / "MiSans-Medium.ttf") if plugin_dir else None
+        if not font_path or not font_path.exists():
+            return "", ""
+        try:
+            encoded = base64.b64encode(font_path.read_bytes()).decode("utf-8")
+        except OSError as e:
+            logger.warning(f"⚠️ 读取 MiSans-Medium.ttf 失败: {e}")
+            return "", ""
+        return encoded, "ttf"
+
+    def _cache_font_payload(self, encoded: str, fmt: str) -> None:
+        expire_at = time.monotonic() + float(getattr(self, "_font_cache_ttl", 60.0))
+        with self._font_cache_lock:
+            self._font_b64_cache = encoded
+            self._font_payload_format = fmt
+            self._font_cache_expire_at = expire_at
+            if self._font_evict_handle is not None:
+                try:
+                    self._font_evict_handle.cancel()
+                except Exception:
+                    pass
+                self._font_evict_handle = None
+            try:
+                loop = asyncio.get_running_loop()
+                self._font_evict_handle = loop.call_later(
+                    float(getattr(self, "_font_cache_ttl", 60.0)) + 0.5,
+                    self._evict_expired_font_cache,
+                )
+            except RuntimeError:
+                pass
 
     def _get_base64_font(self) -> str:
         now = time.monotonic()
         with self._font_cache_lock:
             if self._font_b64_cache and now < self._font_cache_expire_at:
                 return self._font_b64_cache
-        font_path = getattr(self, "_font_path", None)
-        if font_path is None:
-            plugin_dir = getattr(self, "plugin_dir", None)
-            font_path = (plugin_dir / "MiSans-Medium.ttf") if plugin_dir else None
-        if not font_path or not font_path.exists():
+        encoded, fmt = self._read_font_payload()
+        if not encoded:
             return ""
-        try:
-            encoded = base64.b64encode(font_path.read_bytes()).decode("utf-8")
-        except OSError as e:
-            logger.warning(f"⚠️ 读取 MiSans-Medium.ttf 失败: {e}")
-            return ""
-        expire_at = time.monotonic() + float(getattr(self, "_font_cache_ttl", 60.0))
-        with self._font_cache_lock:
-            self._font_b64_cache = encoded
-            self._font_cache_expire_at = expire_at
-            if self._font_evict_handle is not None:
-                try:
-                    self._font_evict_handle.cancel()
-                except Exception:
-                    pass
-                self._font_evict_handle = None
-            try:
-                loop = asyncio.get_running_loop()
-                self._font_evict_handle = loop.call_later(
-                    float(getattr(self, "_font_cache_ttl", 60.0)) + 0.5,
-                    self._evict_expired_font_cache,
-                )
-            except RuntimeError:
-                pass
+        self._cache_font_payload(encoded, fmt)
         return encoded
 
     async def _get_base64_font_async(self) -> str:
-        """异步按需加载字体 base64，避免 10MB 字体读盘阻塞事件循环。"""
+        """异步按需加载字体 base64，避免大字体读盘/编码阻塞事件循环。"""
         now = time.monotonic()
         with self._font_cache_lock:
             if self._font_b64_cache and now < self._font_cache_expire_at:
                 return self._font_b64_cache
-        font_path = getattr(self, "_font_path", None)
-        if font_path is None:
-            plugin_dir = getattr(self, "plugin_dir", None)
-            font_path = (plugin_dir / "MiSans-Medium.ttf") if plugin_dir else None
-        if not font_path or not font_path.exists():
+        encoded, fmt = await asyncio.to_thread(self._read_font_payload)
+        if not encoded:
             return ""
-        try:
-            raw_bytes = await asyncio.to_thread(font_path.read_bytes)
-            encoded = await asyncio.to_thread(
-                lambda data: base64.b64encode(data).decode("utf-8"), raw_bytes
-            )
-        except OSError as e:
-            logger.warning(f"⚠️ 读取 MiSans-Medium.ttf 失败: {e}")
-            return ""
-        expire_at = time.monotonic() + float(getattr(self, "_font_cache_ttl", 60.0))
-        with self._font_cache_lock:
-            self._font_b64_cache = encoded
-            self._font_cache_expire_at = expire_at
-            if self._font_evict_handle is not None:
-                try:
-                    self._font_evict_handle.cancel()
-                except Exception:
-                    pass
-                self._font_evict_handle = None
-            try:
-                loop = asyncio.get_running_loop()
-                self._font_evict_handle = loop.call_later(
-                    float(getattr(self, "_font_cache_ttl", 60.0)) + 0.5,
-                    self._evict_expired_font_cache,
-                )
-            except RuntimeError:
-                pass
+        self._cache_font_payload(encoded, fmt)
         return encoded
+
+    async def _get_font_src_async(self) -> str:
+        """Build a ``data:font/...`` URI for the preferred bundled font."""
+        encoded = await self._get_base64_font_async()
+        if not encoded:
+            return ""
+        fmt = getattr(self, "_font_payload_format", "") or "ttf"
+        return f"data:font/{fmt};base64,{encoded}"
 
     @property
     def base64_font(self) -> str:
@@ -1827,10 +1843,10 @@ class MyPlugin(Star):
         song2 = songs[1] if songs and len(songs) >= 2 else {"name": "", "name_cn": "名称：未知歌曲", "cover_base64": "", "difficulty_type": None, "difficulty_level": None, "difficulty_label": None}
 
         try:
-            base64_font = await self._get_base64_font_async()
+            font_src = await self._get_font_src_async()
             render_data = {
                 "name": user_name or "用户",
-                "base64_font": base64_font,
+                "font_src": font_src,
                 "b64bg": bg_base64,
                 "b64ok": char_images.get('ok', ''),
                 "b64yi": char_images.get('yi', ''),

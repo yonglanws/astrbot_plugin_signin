@@ -123,3 +123,29 @@ def test_signin_font_is_lazy_and_clears_on_terminate(tmp_path):
         assert len(inst.db._connections) == 0
 
     asyncio.run(scenario())
+
+
+def test_signin_font_prefers_bundled_subset(tmp_path):
+    mod = _load_signin_main()
+    inst = mod.MyPlugin.__new__(mod.MyPlugin)
+    inst.plugin_dir = tmp_path
+    inst._font_path = tmp_path / "MiSans-Medium.ttf"
+    inst._font_path.write_bytes(b"FULLFONT")
+    subset_dir = tmp_path / "res"
+    subset_dir.mkdir()
+    inst._font_subset_path = subset_dir / "misans-subset.b64.txt"
+    inst._font_subset_path.write_text("U1VCU0VU\n", encoding="ascii")
+    inst._font_cache_ttl = 60.0
+    inst._font_cache_lock = threading.Lock()
+    inst._font_b64_cache = ""
+    inst._font_payload_format = ""
+    inst._font_cache_expire_at = 0.0
+    inst._font_evict_handle = None
+
+    assert inst.base64_font == "U1VCU0VU"
+    assert inst._font_payload_format == "woff2"
+
+    async def scenario():
+        assert await inst._get_font_src_async() == "data:font/woff2;base64,U1VCU0VU"
+
+    asyncio.run(scenario())

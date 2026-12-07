@@ -211,3 +211,6 @@ data/signin.db
 data/signin_data.json
 data/signin_data.json.bak
 data/config.json
+
+# Generated font subset binary (res/misans-subset.b64.txt is the tracked payload)
+res/misans-subset.woff2

@@ -76,7 +76,18 @@ git clone https://github.com/yonglanws/astrbot_plugin_signin.git
 
 ### 更换字体
 
-替换插件目录下的 `MiSans-Medium.ttf` 后重载。
+插件默认使用 `res/misans-subset.b64.txt`（MiSans WOFF2 子集，base64 约 1.8 MB，覆盖 GB2312 全部汉字、JIS X 0208 日文、假名和界面文案），比完整字体的 ~10.5 MB base64 小 83%。
+
+修改 `main.py` 模板、`characters.json` 或歌曲数据后重新生成：
+
+```bash
+pip install fonttools brotli
+python tests/build_font.py
+# 可选：把生产数据目录带进来，把实际歌曲标题的字形也扫进去
+python tests/build_font.py --data-dir /AstrBot/data/plugin_data/astrbot_plugin_signin
+```
+
+老部署没有 `res/misans-subset.b64.txt` 时会回退到插件根目录的 `MiSans-Medium.ttf`；替换完整 TTF 后重载即可，但请求体会回到 ~10.5 MB base64。子集里缺失的生僻字会逐字回退到系统字体栈。
 
 ## 常见问题
 
